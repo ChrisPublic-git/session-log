@@ -1953,20 +1953,24 @@ const pBy = $('p-by');
 const queueListEl = $('queue-list');
 const queueLabelEl = $('queue-label');
 
-let audioCtx = null, analyser = null, dataArray = null, audioSourceConnected = false;
-function ensureAnalyser(){
-  if(audioSourceConnected) return;
-  try{
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 128;
-    analyser.smoothingTimeConstant = 0.7;
-    dataArray = new Uint8Array(analyser.frequencyBinCount);
-    const source = audioCtx.createMediaElementSource(playerAudio);
-    source.connect(analyser);
-    analyser.connect(audioCtx.destination);
-    audioSourceConnected = true;
-  } catch(e){}
+// Native media playback avoids Web Audio suspension when iOS locks the screen.
+function resumePlayer(){
+  playerAudio.play().catch(() => toast('Tap play to resume playback.'));
+}
+function updateMediaMetadata(track){
+  if(!('mediaSession' in navigator)) return;
+  try { navigator.mediaSession.metadata = new MediaMetadata({title: track.title || 'Session Log', artist: track.by || '', album: 'Session Log'}); } catch(e){}
+}
+function installMediaControls(){
+  if(!('mediaSession' in navigator)) return;
+  const handlers = {
+    play: () => { if(currentPlayingId) resumePlayer(); else if(generalPlaylist.length) playTrack(generalPlaylist[0]); },
+    pause: () => playerAudio.pause(),
+    previoustrack: () => playPrev(),
+    nexttrack: () => playNext(true),
+    seekto: (details) => { if(Number.isFinite(details.seekTime) && Number.isFinite(playerAudio.duration)) playerAudio.currentTime = Math.min(playerAudio.duration, Math.max(0, details.seekTime)); }
+  };
+  Object.entries(handlers).forEach(([action, handler]) => { try { navigator.mediaSession.setActionHandler(action, handler); } catch(e){} });
 }
 
 const miniBarsEl = $('mini-bars');
@@ -1994,11 +1998,10 @@ function groupAverage(arr, buckets){
 }
 
 function drawFrame(){
-  if(analyser && isPlaying){ analyser.getByteFrequencyData(dataArray); }
-  const miniVals = (analyser && isPlaying) ? groupAverage(dataArray, miniBarEls.length) : miniBarEls.map(() => 0);
-  const bigVals = (analyser && isPlaying) ? groupAverage(dataArray, bigBarEls.length) : bigBarEls.map(() => 0);
-  miniBarEls.forEach((el, i) => { el.style.height = (2 + (miniVals[i] / 255) * 18) + 'px'; });
-  bigBarEls.forEach((el, i) => { el.style.height = (3 + (bigVals[i] / 255) * 50) + 'px'; });
+  // Decorative activity bars, not a measured spectrum.
+  const level = i => isPlaying ? (0.2 + 0.8 * Math.abs(Math.sin(playerAudio.currentTime * 5 + i * 1.7))) : 0;
+  miniBarEls.forEach((el, i) => { el.style.height = (2 + level(i) * 18) + 'px'; });
+  bigBarEls.forEach((el, i) => { el.style.height = (3 + level(i) * 50) + 'px'; });
   requestAnimationFrame(drawFrame);
 }
 requestAnimationFrame(drawFrame);
@@ -2024,6 +2027,7 @@ function updateRecIndicators(){
 
 function setPlayingState(state){
   isPlaying = state;
+  if('mediaSession' in navigator){ try { navigator.mediaSession.playbackState = state ? 'playing' : 'paused'; } catch(e){} }
   playPauseBtn.innerHTML = isPlaying ? '&#10074;&#10074;' : '&#9654;';
   updateRecIndicators();
 }
@@ -2032,7 +2036,7 @@ playPauseBtn.addEventListener('click', (e) => {
   e.stopPropagation();
   if(isPlaying){ playerAudio.pause(); return; }
   if(currentPlayingId){
-    ensureAnalyser(); if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); playerAudio.play(); return;
+    resumePlayer(); return;
   }
   if(generalPlaylist.length){ playTrack(generalPlaylist[0]); }
 });
@@ -2057,6 +2061,7 @@ $('p-next').addEventListener('click', (e) => { e.stopPropagation(); playNext(tru
 playerAudio.addEventListener('play', () => setPlayingState(true));
 playerAudio.addEventListener('pause', () => setPlayingState(false));
 playerAudio.addEventListener('ended', () => { setPlayingState(false); playNext(false); });
+installMediaControls();
 
 function renderQueue(){
   if(!queueListEl) return;
@@ -2081,13 +2086,13 @@ function renderQueue(){
 function playFromQueue(index){
   const t = queue[index];
   if(!t) return;
-  ensureAnalyser();
-  if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
   currentPlayingId = t.id;
   pTitle.textContent = t.title;
   pBy.textContent = t.by || '';
-  playerAudio.src = t.url;
-  playerAudio.play();
+  if(playerAudio.src !== new URL(t.url, document.baseURI).href) playerAudio.src = t.url;
+  else if(playerAudio.ended) playerAudio.currentTime = 0;
+  updateMediaMetadata(t);
+  resumePlayer();
   renderQueue();
   renderGeneralPlaylist();
 }
@@ -2298,7 +2303,7 @@ $('save-name-btn').addEventListener('click', async () => {
   const { error } = await sb.from('profiles').insert({ id: currentUser.id, display_name: name });
   if(error){ toast(error.message); return; }
   currentProfile = { id: currentUser.id, display_name: name };
-  enterApp();
+  enterApp(true);
 });
 
 $('signout-btn').addEventListener('click', async () => {
@@ -2323,19 +2328,19 @@ async function boot(user){
   enterApp();
 }
 
-async function enterApp(){
+let appEnteredFor = null;
+async function enterApp(newRegistration = false){
+  if(appEnteredFor === currentUser.id) return;
+  appEnteredFor = currentUser.id;
   $('who-name').textContent = currentProfile.display_name;
   applyRoleVisibility();
-  try{
-    const introKey0 = 'sessionlog.intro.' + (currentUser ? currentUser.id : '');
-    if(localStorage.getItem(introKey0) !== '1'){ const cs0 = document.getElementById('chairman-cutscene'); if(cs0) cs0.hidden = false; }
-  }catch(e){}
+  if(newRegistration){ const cs0 = document.getElementById('chairman-cutscene'); if(cs0) cs0.hidden = false; }
   showScreen('app');
   await loadChallenges();
   loadGreatestHits();
   loadGeneralPlaylist();
   subscribeGeneralPlaylist();
-  maybePlayCutscene();
+  maybePlayCutscene(newRegistration);
 }
 
 /* ---------------- CUTSCENE HOOKS ---------------- */
@@ -2387,7 +2392,7 @@ async function playRandomReveal(challenge, onDone){
   };
 }
 
-function maybePlayCutscene(){
+function maybePlayCutscene(newRegistration = false){
   if(!currentUser) return;
   const uid = currentUser.id;
   const introKey  = 'sessionlog.intro.' + uid;
@@ -2398,17 +2403,11 @@ function maybePlayCutscene(){
   const curId = cur ? String(cur.id) : null;
   const mark = () => { try{ if(curId) localStorage.setItem(chalKey, curId); }catch(e){} };
 
-  if(!introSeen){
+  if(newRegistration && !introSeen){
     playCutscene('intro', () => { try{ localStorage.setItem(introKey,'1'); }catch(e){} mark(); });
     return;
   }
-  if(curId && curId !== lastChal){
-    if(cur.is_random_pick){
-      playRandomReveal(cur, mark);
-    } else {
-      playCutscene('announce', mark);
-    }
-  }
+  if(curId && curId !== lastChal) mark(); // The dashboard banner is the brief challenge announcement.
 }
 
 (function(){
@@ -2500,6 +2499,7 @@ function renderChallengeList(challenges){
     <div class="num">Week ${current.week_number}</div>
     <h3>${escapeHtml(current.title)}</h3>
     <p class="params">${escapeHtml(current.parameters)}</p>
+    ${current.deadline ? `<p class="params">Deadline: ${escapeHtml(new Date(current.deadline).toLocaleString())}</p>` : ""}
   `;
   banner.onclick = () => openChallenge(current);
 
